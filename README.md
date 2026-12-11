@@ -26,8 +26,11 @@ Symbian left them, which is why the handover has to start from a running Symbian
 
 ## How it works
 
-1. **`linuxhandover.exe`** reads the payload from `D:\other\p1i_linux.bin` (the Memory
-   Stick), flushes and finalises all drives so no FAT is left dirty, and calls the LDD.
+1. **`linuxhandover.exe`** copies the firmware Linux needs from the ROM to
+   `D:\other\firmware\` (the audio DSP images from `Z:\private\10200B19\` into `p1i-dsp\`,
+   the WLAN firmware from `Z:\resource\`; only files that are missing or have a different
+   size), reads the payload from `D:\other\p1i_linux.bin` (the Memory Stick), flushes
+   and finalises all drives so no FAT is left dirty, and calls the LDD.
 2. **`linuxhandover.ldd`** (kernel side) copies the payload into physically contiguous RAM
    (`Epoc::AllocPhysicalRam`), identity-maps it, disables interrupts and jumps to it with
    the MMU still on.
@@ -43,7 +46,7 @@ The app does not return; to get back to Symbian, run `reboot` in Linux or pull t
 ## Requirements
 
 - A P1i with the **platform security hack** applied: the package is self-signed and needs
-  the `CommDD` and `DiskAdmin` capabilities, which only a hacked phone accepts.
+  the `CommDD`, `DiskAdmin` and `AllFiles` capabilities, which only a hacked phone accepts.
 - A Memory Stick Micro (M2) for the payload.
 - A kernel image `zImage-p1i` built with [se_p1i_linux](https://github.com/illantalex/se_p1i_linux).
 

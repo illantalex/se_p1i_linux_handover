@@ -17,6 +17,24 @@ _LIT(KLogFile, "C:\\linuxhandover.log");
 // FM radio, whose audio path Linux cannot set up yet). Linux then has no PCM stream.
 _LIT(KNoStreamFile, "D:\\other\\nostream.txt");
 
+// Firmware Linux needs from Symbian's ROM, which is not ours to distribute: copied to the
+// card, where Linux's init puts other\firmware\ into /lib/firmware. The audio DSP images
+// are in a data cage (AllFiles); the WLAN firmware is public.
+static const struct { const TText* iSrc; const TText* iDst; } KFirmware[] = {
+    { _S("Z:\\private\\10200B19\\DspStartupCode.bin"),
+      _S("D:\\other\\firmware\\p1i-dsp\\DspStartupCode.bin") },
+    { _S("Z:\\private\\10200B19\\DspStartupData.bin"),
+      _S("D:\\other\\firmware\\p1i-dsp\\DspStartupData.bin") },
+    { _S("Z:\\private\\10200B19\\DspCodecModule.bin"),
+      _S("D:\\other\\firmware\\p1i-dsp\\DspCodecModule.bin") },
+    { _S("Z:\\private\\10200B19\\DspSrcFilterCoefs.bin"),
+      _S("D:\\other\\firmware\\p1i-dsp\\DspSrcFilterCoefs.bin") },
+    { _S("Z:\\resource\\PhgSA2443_boot.bin"),
+      _S("D:\\other\\firmware\\PhgSA2443_boot.bin") },
+    { _S("Z:\\resource\\PhgSA2443_firmware.bin"),
+      _S("D:\\other\\firmware\\PhgSA2443_firmware.bin") },
+};
+
 const TInt KMaxPayload = 4 * 1024 * 1024;
 
 // RFs::FinaliseDrives() is exported by efsrv.dll (efsrv.dso has _ZN3RFs14FinaliseDrivesEv),
@@ -122,6 +140,45 @@ private:
     TBool iStopping;
 };
 
+// Copies aSrc to aDst unless aDst exists with the same size. Returns 1 when copied, 0 when
+// already there, or an error.
+static TInt CopyFirmware(RFs& aFs, const TDesC& aSrc, const TDesC& aDst) {
+    RFile src;
+    TInt r = src.Open(aFs, aSrc, EFileRead | EFileShareReadersOnly);
+    if (r != KErrNone)
+        return r;
+    TInt size = 0;
+    r = src.Size(size);
+    TEntry entry;
+    if (r == KErrNone && aFs.Entry(aDst, entry) == KErrNone && entry.iSize == size) {
+        src.Close();
+        return 0;
+    }
+    HBufC8* buf = NULL;
+    if (r == KErrNone && (buf = HBufC8::New(size)) == NULL)
+        r = KErrNoMemory;
+    if (r == KErrNone) {
+        TPtr8 ptr = buf->Des();
+        r = src.Read(ptr, size);
+    }
+    src.Close();
+    if (r == KErrNone) {
+        aFs.MkDirAll(aDst);   // KErrAlreadyExists when it is there
+        RFile dst;
+        r = dst.Replace(aFs, aDst, EFileWrite);
+        if (r == KErrNone) {
+            r = dst.Write(*buf);
+            if (r == KErrNone)
+                r = dst.Flush();
+            dst.Close();
+            if (r != KErrNone)
+                aFs.Delete(aDst);   // a partial copy would be taken as up to date
+        }
+    }
+    delete buf;
+    return r == KErrNone ? 1 : r;
+}
+
 static void MainL() {
     RFs fs;
     User::LeaveIfError(fs.Connect());
@@ -171,6 +228,18 @@ static void MainL() {
         logFile.Write(logBuf);
         logBuf.Format(_L8("  self VA  %08x  L1 @%08x = %08x\r\n"), mmu.iSelfVA,
                       mmu.iSelfDescPhys, mmu.iSelfDesc);
+        logFile.Write(logBuf);
+    }
+    logFile.Flush();
+
+    // Copy the firmware to the card (only what is missing or changed), before the payload
+    // takes up the heap. A failure only costs Linux that firmware.
+    for (TUint i = 0; i < sizeof(KFirmware) / sizeof(KFirmware[0]); ++i) {
+        TPtrC dst(KFirmware[i].iDst);
+        r = CopyFirmware(fs, TPtrC(KFirmware[i].iSrc), dst);
+        TBuf8<64> name;
+        name.Copy(TParsePtrC(dst).NameAndExt());
+        logBuf.Format(_L8("Firmware %S: %d (1 copied, 0 present)\r\n"), &name, r);
         logFile.Write(logBuf);
     }
     logFile.Flush();
