@@ -8,9 +8,9 @@ TARGETTYPE      exe
 // self-signed SIS cannot install -- but this device's installer accepts it, so changing
 // the UIDs only risks a conflicting reinstall over the already-registered package.)
 UID             0 0x101F4564
-EPOCHEAPSIZE    0x1000 0x400000
+EPOCHEAPSIZE    0x1000 0x600000
 
-CAPABILITY      CommDD DiskAdmin AllFiles
+CAPABILITY      CommDD DiskAdmin AllFiles UserEnvironment
 
 SOURCEPATH      ..\src
 SOURCE          linuxhandover_app.cpp opascan.cpp
@@ -22,3 +22,4 @@ SYSTEMINCLUDE   \epoc32\include
 LIBRARY         euser.lib
 LIBRARY         efsrv.lib
 LIBRARY         mediaclientaudiostream.lib
+LIBRARY         mediaclientaudioinputstream.lib

@@ -9,13 +9,20 @@
 #include <e32base.h>
 #include <f32file.h>
 #include <mdaaudiooutputstream.h>
+#include <mdaaudioinputstream.h>
 #include <mda/common/audio.h>
+#include <mmf/common/mmffourcc.h>
 
 _LIT(KPayloadFile, "D:\\other\\p1i_linux.bin");
 _LIT(KLogFile, "C:\\linuxhandover.log");
 // If this file exists, no audio stream is started: whatever plays keeps the DSP (e.g. the
 // FM radio, whose audio path Linux cannot set up yet). Linux then has no PCM stream.
 _LIT(KNoStreamFile, "D:\\other\\nostream.txt");
+// Experimental: if this file exists, a raw microphone capture (8 kHz mono 16-bit, Symbian's
+// audio input stream) is started too and left running, for working out how Linux reads it:
+// the modem's analog loop to the codec's line input, the codec and the DSP's capture are
+// then as Symbian sets them up.
+_LIT(KMicStreamFile, "D:\\other\\micstream.txt");
 
 // Firmware Linux needs from Symbian's ROM, which is not ours to distribute: copied to the
 // card, where Linux's init puts other\firmware\ into /lib/firmware. The audio DSP images
@@ -48,6 +55,101 @@ TInt RFsFinaliseDrives(RFs* aFs) __asm__("_ZN3RFs14FinaliseDrivesEv");
 // Linux can feed it (DSP area 0, 44.1 kHz 16-bit stereo, 2016-byte halves). So before the
 // handover, play silence through Symbian's audio stream API until it runs, and hand over with
 // the stream still open. Any failure here only means no sound under Linux.
+// The microphone capture for micstream.txt: opened and read until it has delivered for
+// KRunUs; then, with KQueued buffers queued, aOnRunning is called from the buffer callback,
+// i.e. with the scheduler running (an input stream stalls once nothing takes its buffers,
+// which is what happened when the handover followed after Start returned). aOnRunning does
+// the handover; Start only returns if it fails, or the capture does.
+class CMicStream : public CBase, public MMdaAudioInputStreamCallback {
+public:
+    static CMicStream* NewL() {
+        CMicStream* self = new (ELeave) CMicStream;
+        CleanupStack::PushL(self);
+        self->iStream = CMdaAudioInputStream::NewL(*self);
+        CleanupStack::Pop(self);
+        return self;
+    }
+    TInt Start(TCallBack aOnRunning) {
+        iOnRunning = aOnRunning;
+        CPeriodic* timer = CPeriodic::New(CActive::EPriorityStandard);
+        if (!timer)
+            return KErrNoMemory;
+        iSettings.iSampleRate = TMdaAudioDataSettings::ESampleRate8000Hz;
+        iSettings.iChannels = TMdaAudioDataSettings::EChannelsMono;
+        iSettings.iFlags = 0;
+        iStream->Open(&iSettings);
+        timer->Start(KTimeoutUs, KTimeoutUs, TCallBack(Timeout, this));
+        CActiveScheduler::Start();
+        delete timer;
+        return iError;
+    }
+    TInt Copied() const { return iCopied; }
+private:
+    // 16 s queued, for the time the handover takes after the callback
+    enum { KQueued = 64, KRunUs = 1500000, KTimeoutUs = 4000000 };
+    static TInt Timeout(TAny* aSelf) {
+        CMicStream* self = static_cast<CMicStream*>(aSelf);
+        if (self->iStopping)
+            return EFalse;   // the handover is under way
+        if (self->iError == KErrNone)
+            self->iError = KErrTimedOut;
+        CActiveScheduler::Stop();
+        return EFalse;
+    }
+    void Read(TInt aIndex) {
+        iBuf[aIndex].Zero();
+        TRAPD(r, iStream->ReadL(iBuf[aIndex]));
+        if (r != KErrNone)
+            iError = r;
+    }
+    void MaiscOpenComplete(TInt aError) {
+        if (aError == KErrNone) {
+            TRAP(aError, iStream->SetDataTypeL(TFourCC(KMMFFourCCCodePCM16)));
+            if (aError == KErrNone)
+                TRAP(aError, iStream->SetAudioPropertiesL(TMdaAudioDataSettings::ESampleRate8000Hz,
+                                                          TMdaAudioDataSettings::EChannelsMono));
+        }
+        if (aError != KErrNone) {
+            iError = aError;
+            CActiveScheduler::Stop();
+            return;
+        }
+        iStream->SetGain(iStream->MaxGain());
+        Read(0);
+        iStarted.UniversalTime();
+    }
+    void MaiscBufferCopied(TInt aError, const TDesC8& /*aBuffer*/) {
+        if (aError != KErrNone || iStopping)
+            return;
+        ++iCopied;
+        TTime now;
+        now.UniversalTime();
+        if (now.MicroSecondsFrom(iStarted).Int64() >= KRunUs) {
+            iStopping = ETrue;
+            for (TInt i = 0; i < KQueued; ++i)
+                Read(i);
+            iError = iOnRunning.CallBack();   // returns only if the handover failed
+            CActiveScheduler::Stop();
+            return;
+        }
+        Read(0);
+    }
+    void MaiscRecordComplete(TInt aError) {
+        if (!iStopping) {
+            iError = aError ? aError : KErrEof;
+            CActiveScheduler::Stop();
+        }
+    }
+    CMdaAudioInputStream* iStream;
+    TMdaAudioDataSettings iSettings;
+    TCallBack iOnRunning;
+    TBuf8<4096> iBuf[KQueued];   // 256 ms each at 8 kHz mono
+    TTime iStarted;
+    TInt iCopied;
+    TInt iError;
+    TBool iStopping;
+};
+
 class CSilentStream : public CBase, public MMdaAudioOutputStreamCallback {
 public:
     static CSilentStream* NewL() {
@@ -179,6 +281,44 @@ static TInt CopyFirmware(RFs& aFs, const TDesC& aSrc, const TDesC& aDst) {
     return r == KErrNone ? 1 : r;
 }
 
+// Everything the handover needs at the end of MainL, for FinaliseAndHandover
+struct TFinal {
+    RFs* iFs;
+    RFile* iPayloadFile;
+    RFile* iLogFile;
+    RLinuxHandover* iHandover;
+    HBufC8* iPayload;
+};
+static TFinal gFinal;
+
+// Linux takes over without Symbian shutting down, which for the file systems is like
+// pulling the battery. Close our files and finalise every drive (D:, which the payload came
+// from, included) so no FAT is left dirty. Finalise, log the result, then finalise again,
+// because writing the log dirties C: once more. Then the handover to the bare-metal payload
+// at physical 0x80600000, which does not return; if it does, the error is logged.
+static TInt FinaliseAndHandover(TAny* /*aUnused*/) {
+    TFinal& f = gFinal;
+    TBuf8<160> logBuf;
+    f.iPayloadFile->Close();
+    TInt r = RFsFinaliseDrives(f.iFs);
+    logBuf.Format(_L8("FinaliseDrives: %d\r\nInitiating handover...\r\n"), r);
+    f.iLogFile->Write(logBuf);
+    f.iLogFile->Flush();
+    f.iLogFile->Close();
+    RFsFinaliseDrives(f.iFs);
+
+    r = f.iHandover->Handover(*f.iPayload, 0x80600000);
+
+    if (f.iLogFile->Open(*f.iFs, KLogFile, EFileWrite | EFileShareAny) == KErrNone) {
+        TInt pos = 0;
+        f.iLogFile->Seek(ESeekEnd, pos);
+        logBuf.Format(_L8("Handover returned (error): %d\r\n"), r);
+        f.iLogFile->Write(logBuf);
+        f.iLogFile->Flush();
+    }
+    return r;
+}
+
 static void MainL() {
     RFs fs;
     User::LeaveIfError(fs.Connect());
@@ -307,30 +447,50 @@ static void MainL() {
     logFile.Write(logBuf);
     logFile.Flush();
 
-    // Linux takes over without Symbian shutting down, which for the file systems is like
-    // pulling the battery. Close our files and finalise every drive (D:, which the payload
-    // came from, included) so no FAT is left dirty. Finalise, log the result, then finalise
-    // again, because writing the log dirties C: once more.
-    payloadFile.Close();
-    r = RFsFinaliseDrives(&fs);
-    logBuf.Format(_L8("FinaliseDrives: %d\r\nInitiating handover...\r\n"), r);
-    logFile.Write(logBuf);
-    logFile.Flush();
-    logFile.Close();
-    RFsFinaliseDrives(&fs);
+    gFinal.iFs = &fs;
+    gFinal.iPayloadFile = &payloadFile;
+    gFinal.iLogFile = &logFile;
+    gFinal.iHandover = &handover;
+    gFinal.iPayload = payloadBuf;
 
-    // Handover to the bare-metal payload at physical 0x80600000.
-    // This call does not return.
-    r = handover.Handover(*payloadBuf, 0x80600000);
-
-    // If we get here, handover failed.
-    if (logFile.Open(fs, KLogFile, EFileWrite | EFileShareAny) == KErrNone) {
-        TInt pos = 0;
-        logFile.Seek(ESeekEnd, pos);
-        logBuf.Format(_L8("Handover returned (error): %d\r\n"), r);
+    TEntry micStream;
+    if (fs.Entry(KMicStreamFile, micStream) == KErrNone) {
+        if (!CActiveScheduler::Current()) {
+            CActiveScheduler* micScheduler = new (ELeave) CActiveScheduler;
+            CActiveScheduler::Install(micScheduler);
+        }
+        logBuf.Copy(_L8("micstream.txt: starting the microphone capture, handover from its"
+                        " callback\r\n"));
         logFile.Write(logBuf);
         logFile.Flush();
+        // on the card too, where Linux can read it (rewritten below if the handover fails)
+        RFile micLog;
+        if (micLog.Replace(fs, _L("D:\\other\\micstream.log"), EFileWrite) == KErrNone) {
+            micLog.Write(logBuf);
+            micLog.Close();
+        }
+        // Never deleted either: the capture has to be running at the handover.
+        CMicStream* mic = NULL;
+        TRAP(r, mic = CMicStream::NewL());
+        if (r == KErrNone)
+            r = mic->Start(TCallBack(FinaliseAndHandover));
+        // only here if the capture or the handover failed
+        if (logFile.Open(fs, KLogFile, EFileWrite | EFileShareAny) == KErrNone ||
+            logFile.SubSessionHandle()) {
+            TInt pos = 0;
+            logFile.Seek(ESeekEnd, pos);
+        }
+        logBuf.Format(_L8("micstream.txt: microphone capture %d, %d buffers\r\n"), r,
+                      mic ? mic->Copied() : 0);
+        logFile.Write(logBuf);
+        logFile.Flush();
+        if (micLog.Replace(fs, _L("D:\\other\\micstream.log"), EFileWrite) == KErrNone) {
+            micLog.Write(logBuf);
+            micLog.Close();
+        }
     }
+
+    FinaliseAndHandover(NULL);
 
     CleanupStack::PopAndDestroy(5, &fs);  // payloadBuf, payloadFile, handover, logFile, fs
 }

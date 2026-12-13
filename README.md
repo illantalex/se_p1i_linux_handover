@@ -19,6 +19,11 @@ Linux 6.1 with a BusyBox initramfs, built from the companion kernel repository
 - the FM radio (Si4703): with `D:\other\nostream.txt` on the card the app leaves the DSP
   alone, so start Symbian's FM radio first; Linux then tunes it and the ALSA control
   `Audio Source` switches between the radio and ALSA playback
+- the microphone, experimental: with `D:\other\micstream.txt` the app also starts a raw
+  capture (8 kHz mono, Symbian's audio input stream) and hands over from its callback, with
+  the capture running. The modem's analog chip then loops the microphone to the codec's line
+  input and the DSP writes the samples to its shared buffer (at 0x2E00, two halves of 40
+  samples, semaphore 6), where Linux can read them (`miccap` in the kernel repository)
 - serial console on UART6 (needs soldering, see below); not needed for the display console
 
 The display is not initialised by Linux: it keeps the display controller and panel exactly as
@@ -105,9 +110,17 @@ Modes, picked by a file in `D:\other\` on the memory card:
 
 - `ramdump.txt`: write all of Symbian's RAM to `D:\other\ram_<base>.bin` (about 123 MB),
   e.g. to find BServer's table of modem objects;
-- `dsptrace.txt`: trace the DSP host port and audio block for 90 s while sound starts (at the lowest
-  priority, so other apps such as the FM radio can be started meanwhile);
+- `dsptrace.txt`: trace the DSP host port, audio block, GPIO, clock block and parameter area
+  for 180 s while sound starts (at the lowest priority, so other apps such as the FM radio
+  can be started meanwhile);
+- `opawatch.txt`: every request Symbian sends the modem (OPA, with 64 bytes of arguments)
+  for 90 s, into `D:\other\opa_watch.txt`;
 - none: the register survey, DSP snapshots and a ROM dump (`D:\other\rom.bin`, once).
+
+`mictest.exe` (same package, no UI) records 10 s from the microphone as raw PCM (8 kHz mono,
+16-bit) into `D:\other\mic.raw`, with each step in `D:\other\mictest.log`. Started while
+`regprobe` traces the DSP, it shows how Symbian sets up a raw capture (its voice recorder
+only records AMR, which the DSP encodes).
 
 ## Serial console (optional)
 

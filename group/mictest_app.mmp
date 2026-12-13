@@ -1,0 +1,14 @@
+// mictest_app.mmp -- records 10 s of raw PCM from the microphone (no UI; start it from X-plore).
+
+TARGET          mictest.exe
+TARGETTYPE      exe
+UID             0x100039CE 0xE0005A53
+VENDORID        0
+CAPABILITY      ALL -TCB
+
+SYSTEMINCLUDE   \epoc32\include
+
+SOURCEPATH      ..\src
+SOURCE          mictest_app.cpp
+
+LIBRARY         euser.lib efsrv.lib mediaclientaudioinputstream.lib
