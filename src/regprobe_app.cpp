@@ -1,7 +1,7 @@
 // regprobe_app.cpp
 // Loads regprobe.ldd, logs the UART/clock registers, brings UART5 up and sends a test
-// pattern out of SP2663. Log goes to C:\regprobe.log (root of C:, which X-plore only shows
-// with system files enabled) and, once UART5 is up, out of UART5 as well.
+// pattern out of SP2663. Log goes to D:\other\regprobe.log (on the card, readable over
+// mass storage) and, once UART5 is up, out of UART5 as well.
 //
 // Run order matters: the safe reads come first, the writes next, and the large clock-block
 // dump last, so if an unexpected abort reboots the phone the log already has the rest.
@@ -16,7 +16,7 @@
 #include "regprobe.h"
 #include "opascan.h"
 
-_LIT(KLogFile, "C:\\regprobe.log");
+_LIT(KLogFile, "D:\\other\\regprobe.log");
 _LIT(KRomDumpDir, "D:\\other\\");
 _LIT(KRomDumpFile, "D:\\other\\rom.bin");   // Z: as mapped, for reverse engineering
 const TUint32 KRomSizeMax = 0x04000000;          // sanity limit for the size in the header
@@ -436,17 +436,46 @@ static void DspChannelScan(RRegProbe& aProbe, TLog& aLog, RFs& aFs)
 // Not part of the trigger (they change all the time): SEM (dspcontrolldd's 200 Hz tick on
 // bit 14) and the audio block's counters at 0x28 and 0x40. REP0-2 are not read (it clears
 // them). Also traced, every 16th sample: the GPIO block (G: inputs incl. headset detect,
-// GPO outputs) and the DSP parameter area (P: shared + 0x800-0x9FF: FEV, gains, filters),
-// e.g. for plugging the headphones in during playback.
+// GPO outputs) and the DSP parameter area (P: shared + 0x800-0xBFF: FEV, gains, filters,
+// message 16/17/18 blocks),
+// e.g. for plugging the headphones in during playback; and the clock and power block (S:
+// 0x40004000-0x400041FF), for an enable Symbian may write when it wakes the DSP from
+// standby (logged with the next change, not a trigger itself: it holds status bits).
 _LIT(KTraceTrigger, "D:\\other\\dsptrace.txt");
-const TInt KTraceSeconds = 90;
+const TInt KTraceSeconds = 180;
 const TInt KTraceBoostMs = 3000;
 const TInt KTraceMax = 1500;
-const TInt KTraceApbp = 7;
+const TInt KTraceApbp = 8;
 const TInt KTraceAudio = 0x80 / 4;
 const TInt KTraceDesc = 8;   // DSP-written stream descriptor at shared + 0x440 (IRAM)
 const TInt KTraceGpio = 0x20 / 4;    // GPIO block 0x40028000
-const TInt KTraceParam = 0x200 / 4;  // shared + 0x800
+const TInt KTraceParam = 0x400 / 4;  // shared + 0x800
+const TInt KTraceSyscon = 0x200 / 4; // clock and power block 0x40004000
+
+// The capture area (shared + 0x2C00-0x33FF, raw PCM at 0x2E00 with message 83): a snapshot at
+// each DSP message, logged as the words that changed since the one before (what Symbian
+// writes there before starting a capture), and for the first semaphore 6 events (the DSP's
+// capture signal) the ranges of words the DSP wrote since the event before (the layout).
+const TUint32 KCapOff = 0x2C00;
+const TInt KCapWords = 0x800 / 4;
+const TInt KCapMsgSnaps = 24;
+const TInt KCapEvents = 200;
+const TInt KCapRuns = 6;
+const TUint16 KCapSem = 1 << 6;
+
+struct TCapEvent
+	{
+	TUint32 iTime;
+	TUint16 iCount;
+	TUint16 iRun[KCapRuns][2];	// word offsets from KCapOff, end exclusive
+	};
+
+struct TCapSnap
+	{
+	TUint32 iTime;
+	TUint16 iCmd0;
+	TUint32 iWords[KCapWords];
+	};
 
 struct TTraceEntry
 	{
@@ -456,6 +485,7 @@ struct TTraceEntry
 	TUint32 iDesc[KTraceDesc];
 	TUint32 iGpio[KTraceGpio];
 	TUint32 iParam[KTraceParam];
+	TUint32 iSyscon[KTraceSyscon];
 	};
 
 // Appends " <tag><offset>=<value>" for each word that differs from aPrev (all if no aPrev),
@@ -477,9 +507,11 @@ static void AppendWords(TLog& aLog, TDes8& aLine, const TDesC8& aTag, TUint32 aB
 
 static void DspTrace(RRegProbe& aProbe, TLog& aLog)
 	{
-	static const TUint8 apbp[KTraceApbp] = { 0x08, 0x0C, 0x14, 0x20, 0x28, 0x30, 0x1C };
+	// PADR: the host port's address register keeps the last DSP memory address written
+	// through PDATA (e.g. the DSP's PMU at 0x8086 on a resume)
+	static const TUint8 apbp[KTraceApbp] = { 0x08, 0x0C, 0x14, 0x20, 0x28, 0x30, 0x1C, 0x04 };
 	static const char* const names[KTraceApbp] = { "PCFG", "PSTS", "PMASK", "CMD0", "CMD1",
-	                                                "CMD2", "SEM" };
+	                                                "CMD2", "SEM", "PADR" };
 	const TInt KSem = 6;
 	TTraceEntry cur;
 	TTraceEntry* e = new TTraceEntry[KTraceMax];
@@ -495,6 +527,25 @@ static void DspTrace(RRegProbe& aProbe, TLog& aLog)
 	    aProbe.PeekVirt(obj + 0x1B8, &shared, 1) != KErrNone)
 		shared = 0;
 	Mem::FillZ(&cur, sizeof(cur));
+	TCapSnap* snaps = new TCapSnap[KCapMsgSnaps];
+	TCapEvent* capEv = new TCapEvent[KCapEvents];
+	TUint32* capPrev = new TUint32[KCapWords];
+	TUint32* capCur = new TUint32[KCapWords];
+	TInt nSnaps = 0, nCap = 0, sem6 = 0;
+	TUint16 prevSem = 0;
+	if (!snaps || !capEv || !capPrev || !capCur)
+		{
+		aLog.Line(_L8("dsptrace: no memory for the capture area"));
+		delete[] snaps;
+		delete[] capEv;
+		delete[] capPrev;
+		delete[] capCur;
+		snaps = NULL;
+		capEv = NULL;
+		capPrev = capCur = NULL;
+		}
+	else if (shared)
+		aProbe.PeekVirt(shared + KCapOff, capPrev, KCapWords);
 	TInt freq = 0;
 	HAL::Get(HALData::EFastCounterFrequency, freq);
 	aLog.Line(_L8("== dsptrace: %d s, start playback now (fast counter %d Hz)"), KTraceSeconds,
@@ -527,6 +578,7 @@ static void DspTrace(RRegProbe& aProbe, TLog& aLog)
 			{
 			aProbe.PeekBlock(0x400E8000, cur.iAudio, KTraceAudio);
 			aProbe.PeekBlock(0x40028000, cur.iGpio, KTraceGpio);
+			aProbe.PeekBlock(0x40004000, cur.iSyscon, KTraceSyscon);
 			if (shared)
 				aProbe.PeekVirt(shared + 0x800, cur.iParam, KTraceParam);
 			}
@@ -534,6 +586,40 @@ static void DspTrace(RRegProbe& aProbe, TLog& aLog)
 			aProbe.PeekVirt(shared + 0x440, cur.iDesc, KTraceDesc);
 		cur.iTime = User::FastCounter() - start;
 		++samples;
+		// capture signal: which words the DSP wrote since the last one
+		TUint16 sem = cur.iApbp[KSem];
+		if ((sem & KCapSem) && !(prevSem & KCapSem))
+			{
+			++sem6;
+			if (capEv && shared && nCap < KCapEvents &&
+			    aProbe.PeekVirt(shared + KCapOff, capCur, KCapWords) == KErrNone)
+				{
+				TCapEvent& ev = capEv[nCap++];
+				ev.iTime = cur.iTime;
+				ev.iCount = 0;
+				TInt runStart = -1, last = -10;
+				for (TInt w = 0; w <= KCapWords; ++w)
+					{
+					TBool diff = w < KCapWords && capCur[w] != capPrev[w];
+					if (diff && runStart < 0)
+						runStart = w;
+					if (diff)
+						last = w;
+					if (runStart >= 0 && (w == KCapWords || (!diff && w - last > 2)))
+						{
+						if (ev.iCount < KCapRuns)
+							{
+							ev.iRun[ev.iCount][0] = (TUint16)runStart;
+							ev.iRun[ev.iCount][1] = (TUint16)(last + 1);
+							}
+						++ev.iCount;
+						runStart = -1;
+						}
+					}
+				Mem::Copy(capPrev, capCur, KCapWords * 4);
+				}
+			}
+		prevSem = sem;
 		TBool changed = (n == 0);
 		if (!changed)
 			{
@@ -545,22 +631,35 @@ static void DspTrace(RRegProbe& aProbe, TLog& aLog)
 			// the descriptor's first word only (the rest holds counters)
 			if (!changed && (cur.iDesc[0] != p.iDesc[0] || cur.iDesc[2] != p.iDesc[2]))
 				changed = ETrue;
+			// The inputs (GPIO word 0) are no trigger: bit 26 toggles every few ms on its
+			// own, the modem link's bits 5 (CTS) and 18 whenever Symbian talks to the modem,
+			// bit 28 every 3 ms while the voice recorder records; they filled the trace.
+			// Logged with the next change.
+			for (TInt i = 1; i < KTraceGpio && !changed; ++i)
+				changed = cur.iGpio[i] != p.iGpio[i];
 			if (!changed)
-				changed = Mem::Compare((const TUint8*)cur.iGpio, sizeof(cur.iGpio),
-				                       (const TUint8*)p.iGpio, sizeof(p.iGpio)) != 0 ||
-				          Mem::Compare((const TUint8*)cur.iParam, sizeof(cur.iParam),
+				changed = Mem::Compare((const TUint8*)cur.iParam, sizeof(cur.iParam),
 				                       (const TUint8*)p.iParam, sizeof(p.iParam)) != 0;
 			}
 		if (changed)
 			{
 			// a message or the stream descriptor: the rest of the sequence follows
-			if (!boosted && n > 0)
+			if (n > 0)
 				{
 				const TTraceEntry& p = e[n - 1];
 				TBool msg = cur.iDesc[0] != p.iDesc[0] || cur.iDesc[2] != p.iDesc[2];
 				for (TInt i = 3; i <= 5 && !msg; ++i)
 					msg = cur.iApbp[i] != p.iApbp[i];
-				if (msg)
+				// the capture area at every message
+				if (msg && snaps && shared && nSnaps < KCapMsgSnaps &&
+				    aProbe.PeekVirt(shared + KCapOff, snaps[nSnaps].iWords, KCapWords) ==
+				    KErrNone)
+					{
+					snaps[nSnaps].iTime = cur.iTime;
+					snaps[nSnaps].iCmd0 = cur.iApbp[3];
+					++nSnaps;
+					}
+				if (msg && !boosted)
 					{
 					thread.SetPriority(priority);
 					boosted = ETrue;
@@ -591,6 +690,8 @@ static void DspTrace(RRegProbe& aProbe, TLog& aLog)
 		            KTraceGpio);
 		AppendWords(aLog, line, _L8("P"), 0x800, e[k].iParam, prev ? prev->iParam : NULL,
 		            KTraceParam);
+		AppendWords(aLog, line, _L8("S"), 0, e[k].iSyscon, prev ? prev->iSyscon : NULL,
+		            KTraceSyscon);
 		if (k == 0 || e[k].iDesc[0] != e[k - 1].iDesc[0] || e[k].iDesc[2] != e[k - 1].iDesc[2])
 			{
 			aLog.Line(_L8("%S"), &line);
@@ -600,6 +701,42 @@ static void DspTrace(RRegProbe& aProbe, TLog& aLog)
 		aLog.Line(_L8("%S"), &line);
 		}
 	delete[] e;
+
+	// the capture area at the messages: the words that changed since the snapshot before
+	TUint32 div = freq ? (TUint32)freq : 1;
+	aLog.Line(_L8("== capture area (shared + 0x%x) at %d messages"), KCapOff, nSnaps);
+	for (TInt k = 0; k < nSnaps; ++k)
+		{
+		TBuf8<136> line;
+		line.Format(_L8("%8u us CMD0=%04x"), (TUint32)((TUint64)snaps[k].iTime * 1000000 / div),
+		            snaps[k].iCmd0);
+		AppendWords(aLog, line, _L8("C"), KCapOff, snaps[k].iWords,
+		            k ? snaps[k - 1].iWords : NULL, k ? KCapWords : 0);
+		aLog.Line(_L8("%S"), &line);
+		}
+	if (nSnaps)
+		{
+		// the first one in full, as the area looked before
+		TBuf8<136> line(_L8("first snapshot:"));
+		AppendWords(aLog, line, _L8("C"), KCapOff, snaps[0].iWords, NULL, KCapWords);
+		aLog.Line(_L8("%S"), &line);
+		}
+	aLog.Line(_L8("== semaphore 6: %d rising edges seen, written ranges at the first %d"),
+	          sem6, nCap);
+	for (TInt k = 0; k < nCap; ++k)
+		{
+		TBuf8<136> line;
+		line.Format(_L8("%8u us %d:"), (TUint32)((TUint64)capEv[k].iTime * 1000000 / div),
+		            capEv[k].iCount);
+		for (TInt r = 0; r < capEv[k].iCount && r < KCapRuns; ++r)
+			line.AppendFormat(_L8(" %x-%x"), KCapOff + capEv[k].iRun[r][0] * 4,
+			                  KCapOff + capEv[k].iRun[r][1] * 4);
+		aLog.Line(_L8("%S"), &line);
+		}
+	delete[] snaps;
+	delete[] capEv;
+	delete[] capPrev;
+	delete[] capCur;
 	aLog.Line(_L8("== dsptrace done"));
 	}
 
@@ -775,6 +912,7 @@ const TInt KOpaWatchSeconds = 90;
 const TInt KOpaWatchMaxBlocks = 1024;	// 4 MB
 const TInt KOpaWatchMaxSeen = 4096;
 const TInt KOpaWatchMaxFrameBlocks = 48;
+const TInt KOpaWatchBytes = 24 + 64;	// header + method, then 64 bytes (the scan prints 32)
 
 _LIT8(KFramedMark, " F");
 _LIT8(KNoMark, "");
@@ -792,7 +930,7 @@ static TInt OpaWatchBlock(RFile& aFile, TUint32 aAt, const TUint32* aBuf,
 	{
 	TInt logged = 0;
 	const TUint8* b = (const TUint8*)aBuf;
-	for (TInt off = 0; off + KOpaReqBytes <= KMaxRamWords * 4; off += 2)
+	for (TInt off = 0; off + KOpaWatchBytes <= KMaxRamWords * 4; off += 2)
 		{
 		if (Le32(b + off) != KOpaInvoke)
 			continue;
@@ -810,7 +948,7 @@ static TInt OpaWatchBlock(RFile& aFile, TUint32 aAt, const TUint32* aBuf,
 		if (framed && aFramed)
 			++*aFramed;
 		TUint32 phys = aAt + off, req = Le32(p + 8), sum = 0;
-		for (TInt k = 24; k < KOpaReqBytes; ++k)
+		for (TInt k = 24; k < KOpaWatchBytes; ++k)
 			sum = sum * 31 + p[k];
 		TInt i;
 		for (i = 0; i < aSeenCount; ++i)
@@ -829,7 +967,7 @@ static TInt OpaWatchBlock(RFile& aFile, TUint32 aAt, const TUint32* aBuf,
 		aSeen[i].iReq = req;
 		aSeen[i].iMethod = method;
 		aSeen[i].iSum = sum;
-		TBuf8<200> line;
+		TBuf8<300> line;
 		const TUint8* iid = (const TUint8*)&aProxies[n].iIid;
 		if (aMs < 0)
 			line.Copy(_L8("base"));
@@ -838,10 +976,11 @@ static TInt OpaWatchBlock(RFile& aFile, TUint32 aAt, const TUint32* aBuf,
 		line.AppendFormat(_L8(" %08x%S %02x%02x%02x%02x req %08x method %d:"), phys,
 		                  framed ? &KFramedMark() : &KNoMark(), iid[0],
 		                  iid[1], iid[2], iid[3], req, method);
-		for (TInt k = 24; k < KOpaReqBytes; ++k)
+		for (TInt k = 24; k < KOpaWatchBytes; ++k)
 			line.AppendFormat(_L8(" %02x"), p[k]);
 		line.Append(_L8("\r\n"));
 		aFile.Write(line);
+		aFile.Flush();	// on the card at once: a watch may end with the phone switching off
 		++logged;
 		}
 	return logged;
