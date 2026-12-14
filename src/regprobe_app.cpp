@@ -909,7 +909,7 @@ static void OpaRequestScan(RRegProbe& aProbe, TLog& aLog, RFs& aFs, const TUint3
 // USB: the sequence of calls it causes, in order.
 _LIT(KOpaWatchTrigger, "D:\\other\\opawatch.txt");
 _LIT(KOpaWatchFile, "D:\\other\\opa_watch.txt");
-const TInt KOpaWatchSeconds = 90;
+const TInt KOpaWatchSeconds = 180;
 const TInt KOpaWatchMaxBlocks = 1024;	// 4 MB
 const TInt KOpaWatchMaxSeen = 4096;
 const TInt KOpaWatchMaxFrameBlocks = 48;
