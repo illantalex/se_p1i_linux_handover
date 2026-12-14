@@ -113,8 +113,9 @@ Modes, picked by a file in `D:\other\` on the memory card:
 - `dsptrace.txt`: trace the DSP host port, audio block, GPIO, clock block and parameter area
   for 180 s while sound starts (at the lowest priority, so other apps such as the FM radio
   can be started meanwhile);
-- `opawatch.txt`: every request Symbian sends the modem (OPA, with 64 bytes of arguments)
-  for 90 s, into `D:\other\opa_watch.txt`;
+- `opawatch.txt`: every request Symbian sends the modem (OPA, with 128 bytes of arguments,
+  and the session and stub, which tell objects of one interface apart as `opa.txt` lists
+  them) for 90 s, into `D:\other\opa_watch.txt`;
 - none: the register survey, DSP snapshots and a ROM dump (`D:\other\rom.bin`, once).
 
 `mictest.exe` (same package, no UI) records 10 s from the microphone as raw PCM (8 kHz mono,

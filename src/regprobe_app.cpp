@@ -901,8 +901,9 @@ static void OpaRequestScan(RRegProbe& aProbe, TLog& aLog, RFs& aFs, const TUint3
 // those blocks and their neighbours), is read over and over for KOpaWatchSeconds: a
 // request written anywhere in that heap is caught. Every PDU that is new at its place
 // (other request id, method or arguments) goes to D:\other\opa_watch.txt with the time in
-// ms since the watch began: <ms> <phys>[ F] <IID, first 4 bytes> req <id> method <m>: 32
-// bytes. "F": the request is inside a CAIF frame (0x16 0x00 before it), i.e. in a link layer
+// ms since the watch began: <ms> <phys>[ F] <IID, first 4 bytes> s <session> stub <stub>
+// req <id> method <m>: 128 bytes (enough for IAudioDevice method 21's whole profile path;
+// session and stub tell which object of an interface it is, as opa.txt lists them). "F": the request is inside a CAIF frame (0x16 0x00 before it), i.e. in a link layer
 // transmit buffer, whose blocks are watched as well: every frame on its way to the modem.
 // The first pass's PDUs are written with ms "base". Meant for one event, e.g. plugging in
 // USB: the sequence of calls it causes, in order.
@@ -912,7 +913,9 @@ const TInt KOpaWatchSeconds = 90;
 const TInt KOpaWatchMaxBlocks = 1024;	// 4 MB
 const TInt KOpaWatchMaxSeen = 4096;
 const TInt KOpaWatchMaxFrameBlocks = 48;
-const TInt KOpaWatchBytes = 24 + 64;	// header + method, then 64 bytes (the scan prints 32)
+const TInt KOpaWatchBytes = 24 + 128;	// header + method, then 128 bytes (the scan prints 32)
+// A request near a block's end runs into the next block: its first words, read on demand
+const TInt KOpaTailWords = 64;
 
 _LIT8(KFramedMark, " F");
 _LIT8(KNoMark, "");
@@ -922,15 +925,17 @@ struct TOpaSeen
 	TUint32 iPhys, iReq, iMethod, iSum;
 	};
 
-// The request PDUs in one block read into aBuf (only those wholly inside it): for each, if
-// it is new at its place, a log line. aMs < 0 writes "base".
-static TInt OpaWatchBlock(RFile& aFile, TUint32 aAt, const TUint32* aBuf,
+// The request PDUs that start in one block read into aBuf (KMaxRamWords words, room for
+// KOpaTailWords more): for each, if it is new at its place, a log line. One whose arguments
+// run past the block gets the next block's first words, read then. aMs < 0 writes "base".
+static TInt OpaWatchBlock(RRegProbe& aProbe, RFile& aFile, TUint32 aAt, TUint32* aBuf,
                           const TOpaProxy* aProxies, TInt aCount, TOpaSeen* aSeen,
                           TInt& aSeenCount, TInt aMs, TInt* aFramed = NULL)
 	{
 	TInt logged = 0;
+	TBool tail = EFalse;
 	const TUint8* b = (const TUint8*)aBuf;
-	for (TInt off = 0; off + KOpaWatchBytes <= KMaxRamWords * 4; off += 2)
+	for (TInt off = 0; off + 24 <= KMaxRamWords * 4; off += 2)
 		{
 		if (Le32(b + off) != KOpaInvoke)
 			continue;
@@ -942,6 +947,13 @@ static TInt OpaWatchBlock(RFile& aFile, TUint32 aAt, const TUint32* aBuf,
 				break;
 		if (n == aCount || method >= KOpaMaxMethod)
 			continue;
+		if (off + KOpaWatchBytes > KMaxRamWords * 4 && !tail)
+			{
+			if (aProbe.PeekRam(aAt + KMaxRamWords * 4, aBuf + KMaxRamWords,
+			                   KOpaTailWords) != KErrNone)
+				Mem::FillZ(aBuf + KMaxRamWords, KOpaTailWords * 4);
+			tail = ETrue;
+			}
 		// Inside a CAIF frame (channel 0x16, 0x00 before it): a link layer transmit buffer
 		// (CAIF mux, bridge driver), not BServer's heap
 		TBool framed = off >= 2 && b[off - 2] == 0x16 && b[off - 1] == 0x00;
@@ -967,15 +979,15 @@ static TInt OpaWatchBlock(RFile& aFile, TUint32 aAt, const TUint32* aBuf,
 		aSeen[i].iReq = req;
 		aSeen[i].iMethod = method;
 		aSeen[i].iSum = sum;
-		TBuf8<300> line;
+		TBuf8<600> line;
 		const TUint8* iid = (const TUint8*)&aProxies[n].iIid;
 		if (aMs < 0)
 			line.Copy(_L8("base"));
 		else
 			line.Format(_L8("%d"), aMs);
-		line.AppendFormat(_L8(" %08x%S %02x%02x%02x%02x req %08x method %d:"), phys,
-		                  framed ? &KFramedMark() : &KNoMark(), iid[0],
-		                  iid[1], iid[2], iid[3], req, method);
+		line.AppendFormat(_L8(" %08x%S %02x%02x%02x%02x s %08x stub %08x req %08x method %d:"),
+		                  phys, framed ? &KFramedMark() : &KNoMark(), iid[0], iid[1], iid[2],
+		                  iid[3], session, stub, req, method);
 		for (TInt k = 24; k < KOpaWatchBytes; ++k)
 			line.AppendFormat(_L8(" %02x"), p[k]);
 		line.Append(_L8("\r\n"));
@@ -995,7 +1007,7 @@ static void OpaWatch(RRegProbe& aProbe, TLog& aLog, RFs& aFs)
 		aLog.Line(_L8("no RAM bank list"));
 		return;
 		}
-	TUint32* buf = new TUint32[KMaxRamWords];
+	TUint32* buf = new TUint32[KMaxRamWords + KOpaTailWords];
 	TOpaProxy* proxies = new TOpaProxy[KOpaMaxProxies];
 	TUint32* blocks = new TUint32[KOpaWatchMaxBlocks];
 	TOpaSeen* seen = new TOpaSeen[KOpaWatchMaxSeen];
@@ -1023,7 +1035,7 @@ static void OpaWatch(RRegProbe& aProbe, TLog& aLog, RFs& aFs)
 			if (aProbe.PeekRam(at, buf, KMaxRamWords) != KErrNone)
 				continue;
 			TInt framedHere = 0;
-			TInt found = OpaWatchBlock(f, at, buf, proxies, count, seen, nseen, -1,
+			TInt found = OpaWatchBlock(aProbe, f, at, buf, proxies, count, seen, nseen, -1,
 			                           &framedHere);
 			base += found;
 			for (TInt d = -1; framedHere > 0 && d <= 1; ++d)
@@ -1082,8 +1094,8 @@ static void OpaWatch(RRegProbe& aProbe, TLog& aLog, RFs& aFs)
 		us = now.MicroSecondsFrom(start).Int64();
 		for (TInt k = 0; k < nblocks; ++k)
 			if (aProbe.PeekRam(blocks[k], buf, KMaxRamWords) == KErrNone)
-				logged += OpaWatchBlock(f, blocks[k], buf, proxies, count, seen, nseen,
-				                        (TInt)(us / 1000));
+				logged += OpaWatchBlock(aProbe, f, blocks[k], buf, proxies, count, seen,
+				                        nseen, (TInt)(us / 1000));
 		++rounds;
 		}
 	while (us < (TInt64)KOpaWatchSeconds * 1000000);
